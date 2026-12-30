@@ -13,6 +13,21 @@ from typing import Any
 from backend.app.config_loader import load_config
 from ml.train import explain_forest_tree_path, predict_forest_proba
 
+_JSON_FILE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _load_json_cached(path: str) -> dict[str, Any]:
+    abs_path = os.path.abspath(path)
+    st = os.stat(abs_path)
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _JSON_FILE_CACHE.get(abs_path)
+    if cached and cached[0] == sig:
+        return cached[1]
+    with open(abs_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    _JSON_FILE_CACHE[abs_path] = (sig, data)
+    return data
+
 
 def compute_top_contributing_features(
     features: dict[str, Any],
@@ -76,10 +91,8 @@ def run_ml_inference_on_flow(
             "top_contributing_features": [],
         }
 
-    with open(schema_path, "r", encoding="utf-8") as sf:
-        schema = json.load(sf)
-    with open(model_path, "r", encoding="utf-8") as mf:
-        model = json.load(mf)
+    schema = _load_json_cached(schema_path)
+    model = _load_json_cached(model_path)
 
     vec = [float(features.get(f["name"], 0.0)) for f in schema["features"]]
     prob = round(predict_forest_proba(model["trees"], vec), 4)

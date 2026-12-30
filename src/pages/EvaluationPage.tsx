@@ -281,7 +281,7 @@ export function EvaluationPage() {
               {/* Chart */}
               <div className="h-40 pt-2 border-t border-[var(--color-rule)]">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data.hybrid_comparison}>
+                  <BarChart data={data.hybrid_comparison ?? undefined}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--color-rule)" />
                     <XAxis dataKey="mode" tick={{ fontSize: 11, fill: 'var(--color-muted)' }} />
                     <YAxis domain={[0, 1]} tick={{ fontSize: 11, fill: 'var(--color-muted)' }} />

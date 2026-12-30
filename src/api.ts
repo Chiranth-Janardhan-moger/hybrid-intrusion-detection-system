@@ -174,6 +174,7 @@ export async function fetchIpsStatus(): Promise<IpsStatusResponse> {
 
 export async function toggleIpsBlockMode(params: {
   block_mode_enabled?: boolean;
+  ttl_minutes?: number;
   block_ip?: string;
   unblock_ip?: string;
   clear_logs?: boolean;

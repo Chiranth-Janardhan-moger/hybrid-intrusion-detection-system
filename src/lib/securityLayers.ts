@@ -2,6 +2,7 @@ export type QuarantinedIpEntry = {
   ip: string;
   reason: string;
   quarantined_at: string;
+  expires_at?: string | null;
   trigger_layer: 'signature' | 'ml' | 'entropy' | 'honeypot';
   risk_score: number;
   blocked_attempts: number;

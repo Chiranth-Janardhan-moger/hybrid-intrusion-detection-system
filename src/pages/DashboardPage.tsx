@@ -122,6 +122,20 @@ export function DashboardPage() {
     setIpsStatus(updated);
   };
 
+  const handleChangeTtl = async (ttlMinutes: number) => {
+    const updated = await toggleIpsBlockMode({ ttl_minutes: ttlMinutes });
+    setIpsStatus(updated);
+  };
+
+  const formatRemainingTtl = (expiresAt?: string | null): string => {
+    if (!expiresAt) return 'perm';
+    const msLeft = new Date(expiresAt).getTime() - Date.now();
+    if (msLeft <= 0) return 'expiring';
+    const minsLeft = Math.ceil(msLeft / 60_000);
+    if (minsLeft >= 60) return `${Math.ceil(minsLeft / 60)}h left`;
+    return `${minsLeft}m left`;
+  };
+
   if (loading && !summary) {
     return (
       <div className="flex items-center justify-center h-64">
@@ -278,6 +292,20 @@ export function DashboardPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label className="flex items-center gap-1.5 text-xs text-slate-600">
+              <span>Ban TTL:</span>
+              <select
+                value={ipsStatus?.default_ttl_minutes ?? 15}
+                onChange={(e) => handleChangeTtl(Number(e.target.value))}
+                className="px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              >
+                <option value={15}>15m</option>
+                <option value={60}>1h</option>
+                <option value={1440}>24h</option>
+                <option value={0}>Permanent</option>
+              </select>
+            </label>
+
             <button
               type="button"
               onClick={handleToggleIpsBlock}
@@ -315,7 +343,7 @@ export function DashboardPage() {
               >
                 <strong className="font-mono text-[11px]">{q.ip}</strong>
                 <span className="text-fuchsia-700">
-                  [{q.trigger_layer.toUpperCase()}
+                  [{q.trigger_layer.toUpperCase()}, {formatRemainingTtl(q.expires_at)}
                   {q.blocked_attempts > 0 ? `, ${q.blocked_attempts} dropped` : ''}]
                 </span>
                 <button

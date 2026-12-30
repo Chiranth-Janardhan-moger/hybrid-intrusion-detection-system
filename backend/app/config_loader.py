@@ -3,11 +3,24 @@
 Shared YAML Configuration Loader for Python Backend & ML Pipeline.
 Parses config.yaml without requiring external packages if PyYAML is not installed.
 """
+import copy
 import os
 from typing import Any
 
+_CONFIG_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
+
 
 def load_config(config_path: str = "config.yaml") -> dict[str, Any]:
+    abs_path = os.path.abspath(config_path)
+    sig: tuple[int, int] | None = None
+    if os.path.exists(abs_path):
+        st = os.stat(abs_path)
+        sig = (st.st_mtime_ns, st.st_size)
+
+    cached = _CONFIG_CACHE.get(abs_path)
+    if cached and cached[0] == sig:
+        return copy.deepcopy(cached[1])
+
     cfg: dict[str, Any] = {
         "app": {"max_upload_mb": 100, "database_path": "data/hybrid_ids.db"},
         "flow_timeouts": {
@@ -49,11 +62,13 @@ def load_config(config_path: str = "config.yaml") -> dict[str, Any]:
                             cfg[k].update(v)
                         else:
                             cfg[k] = v
+                    _CONFIG_CACHE[abs_path] = (sig, copy.deepcopy(cfg))
                     return cfg
     except ImportError:
         pass
 
     if not os.path.exists(config_path):
+        _CONFIG_CACHE[abs_path] = (sig, copy.deepcopy(cfg))
         return cfg
 
     with open(config_path, "r", encoding="utf-8") as f:
@@ -82,4 +97,5 @@ def load_config(config_path: str = "config.yaml") -> dict[str, Any]:
                 cfg["risk_scoring"]["weights"][k] = float(v)
             elif k in ("low_max", "medium_max", "high_max", "critical_min"):
                 cfg["risk_scoring"]["categories"][k] = int(float(v))
+    _CONFIG_CACHE[abs_path] = (sig, copy.deepcopy(cfg))
     return cfg

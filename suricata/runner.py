@@ -10,10 +10,18 @@ import os
 import re
 from typing import Any
 
+_RULES_CACHE: dict[str, tuple[tuple[int, int], list[dict[str, Any]]]] = {}
+
 
 def parse_suricata_rules(rules_path: str = "suricata/rules/local.rules") -> list[dict[str, Any]]:
     if not os.path.exists(rules_path):
         return []
+    abs_path = os.path.abspath(rules_path)
+    st = os.stat(abs_path)
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _RULES_CACHE.get(abs_path)
+    if cached and cached[0] == sig:
+        return cached[1]
     rules: list[dict[str, Any]] = []
     with open(rules_path, "r", encoding="utf-8") as f:
         for line in f:
@@ -40,6 +48,7 @@ def parse_suricata_rules(rules_path: str = "suricata/rules/local.rules") -> list
                     "dst_port": int(dst_port_str) if dst_port_str.isdigit() else None,
                     "contents": contents,
                 })
+    _RULES_CACHE[abs_path] = (sig, rules)
     return rules
 
 

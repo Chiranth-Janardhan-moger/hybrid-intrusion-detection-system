@@ -59,7 +59,8 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function renderQuarantineHtml(ip: string, reason: string, riskScore: number): string {
+function renderQuarantineHtml(ip: string, reason: string, riskScore: number, expiresAt?: string | null): string {
+  const expiryLabel = expiresAt ? `${new Date(expiresAt).toISOString()} (UTC)` : 'Permanent (manual Unban required)';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -86,6 +87,7 @@ function renderQuarantineHtml(ip: string, reason: string, riskScore: number): st
       <div><strong>Client IP:</strong> ${escapeHtml(ip)}</div>
       <div><strong>Reason:</strong> ${escapeHtml(reason)}</div>
       <div><strong>Risk Score:</strong> ${riskScore}/100 (Critical)</div>
+      <div><strong>Expires:</strong> ${escapeHtml(expiryLabel)}</div>
       <div><strong>Enforcement:</strong> App-level Layer 0 Pre-Filter</div>
     </div>
     <p class="hint">Ask the defender on System A to click <strong>Unban</strong> next to this IP in the Hybrid IDS Dashboard, then refresh this page.</p>
@@ -173,12 +175,13 @@ let liveState: LiveCaptureStatus = {
   last_job_id: null,
 };
 
-// Active IPS Firewall / Prevention State
-// Starts with block_mode_enabled = false so the first run of `python live_demo.py`
-// shows all queries ALLOWED (while raising alerts in the IDS), and turning it ON
-// blocks all attack queries while still allowing safe queries!
+const parsedEnvTtl = Number.parseInt(process.env.IPS_DEFAULT_TTL_MINUTES || '15', 10);
+const DEFAULT_QUARANTINE_TTL_MINUTES = Number.isFinite(parsedEnvTtl) && parsedEnvTtl >= 0 ? parsedEnvTtl : 15;
+
+// Active IPS Firewall / Prevention State (quarantine & settings persisted in SQLite)
 const ipsState: IpsStatusResponse = {
   block_mode_enabled: false,
+  default_ttl_minutes: DEFAULT_QUARANTINE_TTL_MINUTES,
   blocked_ips: [],
   quarantined_ips: [],
   stats: {
@@ -247,7 +250,89 @@ db.exec(`
     rule_version TEXT,
     model_version TEXT
   );
+
+  CREATE TABLE IF NOT EXISTS quarantined_ips (
+    ip TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    quarantined_at TEXT NOT NULL,
+    expires_at TEXT,
+    trigger_layer TEXT NOT NULL,
+    risk_score REAL NOT NULL,
+    blocked_attempts INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS ips_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    block_mode_enabled INTEGER NOT NULL DEFAULT 0,
+    default_ttl_minutes INTEGER NOT NULL DEFAULT 15
+  );
 `);
+
+function saveIpsSettings(): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO ips_settings (id, block_mode_enabled, default_ttl_minutes) VALUES (1, ?, ?)`,
+  ).run(ipsState.block_mode_enabled ? 1 : 0, ipsState.default_ttl_minutes ?? DEFAULT_QUARANTINE_TTL_MINUTES);
+}
+
+function pruneExpiredQuarantine(): void {
+  const nowIso = new Date().toISOString();
+  const expiredRows = db
+    .prepare(`SELECT ip FROM quarantined_ips WHERE expires_at IS NOT NULL AND expires_at <= ?`)
+    .all(nowIso) as Array<{ ip: string }>;
+  if (expiredRows.length === 0) return;
+
+  db.prepare(`DELETE FROM quarantined_ips WHERE expires_at IS NOT NULL AND expires_at <= ?`).run(nowIso);
+  const expiredSet = new Set(expiredRows.map((r) => String(r.ip)));
+  ipsState.quarantined_ips = ipsState.quarantined_ips.filter((q) => !expiredSet.has(q.ip));
+  ipsState.blocked_ips = ipsState.blocked_ips.filter((ip) => !expiredSet.has(ip));
+}
+
+function loadIpsStateFromDb(): void {
+  const settings = db
+    .prepare(`SELECT block_mode_enabled, default_ttl_minutes FROM ips_settings WHERE id = 1`)
+    .get() as { block_mode_enabled?: number; default_ttl_minutes?: number } | undefined;
+  if (settings) {
+    ipsState.block_mode_enabled = Boolean(settings.block_mode_enabled);
+    if (typeof settings.default_ttl_minutes === 'number' && settings.default_ttl_minutes >= 0) {
+      ipsState.default_ttl_minutes = settings.default_ttl_minutes;
+    }
+  } else {
+    saveIpsSettings();
+  }
+
+  pruneExpiredQuarantine();
+  const rows = db
+    .prepare(`SELECT * FROM quarantined_ips ORDER BY quarantined_at DESC`)
+    .all() as Array<Record<string, unknown>>;
+  ipsState.quarantined_ips = rows.map((r) => ({
+    ip: String(r.ip),
+    reason: String(r.reason),
+    quarantined_at: String(r.quarantined_at),
+    expires_at: r.expires_at !== null && r.expires_at !== undefined ? String(r.expires_at) : null,
+    trigger_layer: (r.trigger_layer as 'signature' | 'ml' | 'entropy' | 'honeypot') || 'signature',
+    risk_score: Number(r.risk_score),
+    blocked_attempts: Number(r.blocked_attempts ?? 0),
+  }));
+  ipsState.blocked_ips = ipsState.quarantined_ips.map((q) => q.ip);
+}
+
+function persistQuarantineIncrement(ip: string, blockedAttempts: number): void {
+  db.prepare(`UPDATE quarantined_ips SET blocked_attempts = ? WHERE ip = ?`).run(blockedAttempts, ip);
+}
+
+function clearAllQuarantineDb(): void {
+  db.prepare(`DELETE FROM quarantined_ips`).run();
+  ipsState.quarantined_ips = [];
+  ipsState.blocked_ips = [];
+}
+
+function removeQuarantineIpDb(ip: string): void {
+  db.prepare(`DELETE FROM quarantined_ips WHERE ip = ?`).run(ip);
+  ipsState.blocked_ips = ipsState.blocked_ips.filter((x) => x !== ip);
+  ipsState.quarantined_ips = ipsState.quarantined_ips.filter((x) => x.ip !== ip);
+}
+
+loadIpsStateFromDb();
 
 for (const alterSql of [
   `ALTER TABLE jobs ADD COLUMN processing_time_ms REAL NOT NULL DEFAULT 0`,
@@ -283,11 +368,126 @@ function getHealthStatus(): {
   };
 }
 
+type WorkerResponse = {
+  id?: number;
+  ok: boolean;
+  job_id?: string;
+  processing_time_ms?: number;
+  data?: unknown;
+  error?: string;
+};
+
+let pythonWorker: childProcess.ChildProcessWithoutNullStreams | null = null;
+let workerStdoutBuf = '';
+let workerNextId = 1;
+const workerPending = new Map<
+  number,
+  { resolve: (value: WorkerResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+>();
+
+function rejectAllWorkerPending(err: Error): void {
+  for (const [, entry] of workerPending) {
+    clearTimeout(entry.timer);
+    entry.reject(err);
+  }
+  workerPending.clear();
+}
+
+function ensurePythonWorker(): childProcess.ChildProcessWithoutNullStreams {
+  if (pythonWorker && !pythonWorker.killed && pythonWorker.exitCode === null) {
+    return pythonWorker;
+  }
+  const proc = childProcess.spawn(PYTHON_CMD, ['-u', '-m', 'backend.app.worker'], {
+    cwd: process.cwd(),
+    env: { ...process.env, PYTHONUNBUFFERED: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  workerStdoutBuf = '';
+
+  proc.stdout.on('data', (chunk: Buffer) => {
+    workerStdoutBuf += chunk.toString('utf-8');
+    let nlIdx = workerStdoutBuf.indexOf('\n');
+    while (nlIdx !== -1) {
+      const line = workerStdoutBuf.slice(0, nlIdx).trim();
+      workerStdoutBuf = workerStdoutBuf.slice(nlIdx + 1);
+      if (line) {
+        try {
+          const msg = JSON.parse(line) as WorkerResponse;
+          if (typeof msg.id === 'number') {
+            const pending = workerPending.get(msg.id);
+            if (pending) {
+              clearTimeout(pending.timer);
+              workerPending.delete(msg.id);
+              pending.resolve(msg);
+            }
+          }
+        } catch {
+          // ignore malformed non-protocol line
+        }
+      }
+      nlIdx = workerStdoutBuf.indexOf('\n');
+    }
+  });
+
+  proc.on('error', (err) => {
+    if (pythonWorker === proc) pythonWorker = null;
+    rejectAllWorkerPending(err);
+  });
+
+  proc.on('exit', (code, signal) => {
+    if (pythonWorker === proc) pythonWorker = null;
+    rejectAllWorkerPending(new Error(`Python worker exited (code=${code}, signal=${signal})`));
+  });
+
+  pythonWorker = proc;
+  return proc;
+}
+
+function shutdownPythonWorker(): void {
+  if (pythonWorker && !pythonWorker.killed) {
+    try {
+      pythonWorker.kill();
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  pythonWorker = null;
+}
+
+process.once('exit', shutdownPythonWorker);
+process.once('SIGINT', () => {
+  shutdownPythonWorker();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  shutdownPythonWorker();
+  process.exit(0);
+});
+
+async function callPythonWorker(payload: Record<string, unknown>, timeoutMs = 30_000): Promise<WorkerResponse> {
+  const proc = ensurePythonWorker();
+  const id = workerNextId++;
+  return new Promise<WorkerResponse>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      workerPending.delete(id);
+      reject(new Error(`Python worker request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    workerPending.set(id, { resolve, reject, timer });
+    proc.stdin.write(`${JSON.stringify({ ...payload, id })}\n`, 'utf-8', (err) => {
+      if (err) {
+        clearTimeout(timer);
+        workerPending.delete(id);
+        reject(err);
+      }
+    });
+  });
+}
+
 /**
  * Single Source of Truth Pipeline Delegation:
- * Invokes `python3 -m backend.app.main` so all PCAP parsing, Suricata rule matching,
- * Random Forest inference, Tree-Path attribution, and 4-component risk scoring are
- * computed exclusively by the Python backend and written once to SQLite.
+ * Dispatches PCAP processing to the persistent Python worker (`backend.app.worker`)
+ * so config, Suricata rules, and the Random Forest model stay cached in memory.
+ * Falls back to one-shot `python -m backend.app.main` if the worker fails.
  */
 async function runPcapJobPipeline(
   filename: string,
@@ -304,35 +504,52 @@ async function runPcapJobPipeline(
   fs.writeFileSync(tmpFile, buf);
 
   try {
-    const args = [
-      '-m',
-      'backend.app.main',
-      '--pcap-file',
-      tmpFile,
-      '--filename',
-      filename,
-      '--job-id',
-      jobId,
-      '--created-at',
-      createdAt,
-      '--db-path',
-      DB_PATH,
-    ];
-    if (health.suricata === 'unavailable') {
-      args.push('--suricata-unavailable');
-    }
-    if (health.model === 'missing') {
-      args.push('--model-missing');
-    }
+    try {
+      const workerResp = await callPythonWorker({
+        op: 'process_pcap',
+        pcap_file: tmpFile,
+        filename,
+        job_id: jobId,
+        created_at: createdAt,
+        db_path: DB_PATH,
+        suricata_unavailable: health.suricata === 'unavailable',
+        model_missing: health.model === 'missing',
+      });
+      if (!workerResp.ok) {
+        throw new Error(workerResp.error || 'Worker pipeline error');
+      }
+      return workerResp.job_id || jobId;
+    } catch {
+      const args = [
+        '-m',
+        'backend.app.main',
+        '--pcap-file',
+        tmpFile,
+        '--filename',
+        filename,
+        '--job-id',
+        jobId,
+        '--created-at',
+        createdAt,
+        '--db-path',
+        DB_PATH,
+      ];
+      if (health.suricata === 'unavailable') {
+        args.push('--suricata-unavailable');
+      }
+      if (health.model === 'missing') {
+        args.push('--model-missing');
+      }
 
-    const { stdout } = await execFileAsync(PYTHON_CMD, args, {
-      cwd: process.cwd(),
-      encoding: 'utf-8',
-      timeout: 30_000,
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    const parsed = JSON.parse(stdout.trim()) as { job_id: string };
-    return parsed.job_id || jobId;
+      const { stdout } = await execFileAsync(PYTHON_CMD, args, {
+        cwd: process.cwd(),
+        encoding: 'utf-8',
+        timeout: 30_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      const parsed = JSON.parse(stdout.trim()) as { job_id: string };
+      return parsed.job_id || jobId;
+    }
   } finally {
     if (fs.existsSync(tmpFile)) {
       try {
@@ -460,6 +677,7 @@ async function startServer() {
       return;
     }
 
+    pruneExpiredQuarantine();
     const existingQuarantine = ipsState.quarantined_ips.find((q) => q.ip === clientIp);
     if (!existingQuarantine) {
       next();
@@ -467,6 +685,7 @@ async function startServer() {
     }
 
     existingQuarantine.blocked_attempts += 1;
+    persistQuarantineIncrement(clientIp, existingQuarantine.blocked_attempts);
     ipsState.stats.total_queries += 1;
     ipsState.stats.attacks_blocked += 1;
     ipsState.stats.quarantine_drops += 1;
@@ -499,7 +718,7 @@ async function startServer() {
     const accept = String(req.headers.accept || '');
     if (accept.includes('text/html') && !reqPath.startsWith('/api/')) {
       res.status(403).setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.send(renderQuarantineHtml(clientIp, existingQuarantine.reason, 100));
+      res.send(renderQuarantineHtml(clientIp, existingQuarantine.reason, 100, existingQuarantine.expires_at));
       return;
     }
 
@@ -508,6 +727,7 @@ async function startServer() {
       http_status: 403,
       ip: clientIp,
       reason: existingQuarantine.reason,
+      expires_at: existingQuarantine.expires_at ?? null,
       risk_score: 100,
       detail,
     });
@@ -539,18 +759,27 @@ async function startServer() {
     res.json(getHealthStatus());
   });
 
-  // 1b. GET /api/config (authoritative config from backend/app/config_loader.py)
+  // 1b. GET /api/config (authoritative config from persistent Python worker)
   app.get('/api/config', async (_req, res) => {
     try {
-      const { stdout } = await execFileAsync(PYTHON_CMD, ['-m', 'backend.app.main', '--get-config'], {
-        cwd: process.cwd(),
-        encoding: 'utf-8',
-        timeout: 5000,
-      });
-      res.json(JSON.parse(stdout.trim()));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ detail: msg });
+      const workerResp = await callPythonWorker({ op: 'get_config' }, 5000);
+      if (workerResp.ok && workerResp.data) {
+        res.json(workerResp.data);
+        return;
+      }
+      throw new Error(workerResp.error || 'Worker config error');
+    } catch {
+      try {
+        const { stdout } = await execFileAsync(PYTHON_CMD, ['-m', 'backend.app.main', '--get-config'], {
+          cwd: process.cwd(),
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        res.json(JSON.parse(stdout.trim()));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(500).json({ detail: msg });
+      }
     }
   });
 
@@ -816,13 +1045,28 @@ async function startServer() {
     reason: string,
     triggerLayer: 'signature' | 'ml' | 'entropy' | 'honeypot',
     riskScore: number,
+    ttlMinutesOverride?: number,
   ): void {
+    pruneExpiredQuarantine();
     const existing = ipsState.quarantined_ips.find((q) => q.ip === ip);
     if (!existing) {
+      const effectiveTtl =
+        typeof ttlMinutesOverride === 'number' && Number.isFinite(ttlMinutesOverride) && ttlMinutesOverride >= 0
+          ? Math.floor(ttlMinutesOverride)
+          : ipsState.default_ttl_minutes ?? DEFAULT_QUARANTINE_TTL_MINUTES;
+      const quarantinedAt = new Date().toISOString();
+      const expiresAt = effectiveTtl > 0 ? new Date(Date.now() + effectiveTtl * 60_000).toISOString() : null;
+
+      db.prepare(
+        `INSERT OR REPLACE INTO quarantined_ips (ip, reason, quarantined_at, expires_at, trigger_layer, risk_score, blocked_attempts)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      ).run(ip, reason, quarantinedAt, expiresAt, triggerLayer, riskScore);
+
       ipsState.quarantined_ips.unshift({
         ip,
         reason,
-        quarantined_at: new Date().toISOString(),
+        quarantined_at: quarantinedAt,
+        expires_at: expiresAt,
         trigger_layer: triggerLayer,
         risk_score: riskScore,
         blocked_attempts: 0,
@@ -849,9 +1093,11 @@ async function startServer() {
     // =========================================================================
     // LAYER 0: Stateful IP Auto-Quarantine Pre-Filter (0.01ms Zero-Trust Drop)
     // =========================================================================
+    pruneExpiredQuarantine();
     const existingQuarantine = ipsState.quarantined_ips.find((q) => q.ip === input.src_ip);
     if (existingQuarantine && ipsState.block_mode_enabled) {
       existingQuarantine.blocked_attempts += 1;
+      persistQuarantineIncrement(input.src_ip, existingQuarantine.blocked_attempts);
       ipsState.stats.total_queries += 1;
       ipsState.stats.attacks_blocked += 1;
       ipsState.stats.quarantine_drops += 1;
@@ -1099,36 +1345,40 @@ async function startServer() {
   });
 
   app.get('/api/ips/status', (_req, res) => {
+    pruneExpiredQuarantine();
     res.json(ipsState);
   });
 
   app.post('/api/ips/toggle', requireAdminAuth, (req, res) => {
-    const { block_mode_enabled, block_ip, unblock_ip, clear_logs } = req.body as {
+    pruneExpiredQuarantine();
+    const { block_mode_enabled, ttl_minutes, block_ip, unblock_ip, clear_logs } = req.body as {
       block_mode_enabled?: boolean;
+      ttl_minutes?: number;
       block_ip?: string;
       unblock_ip?: string;
       clear_logs?: boolean;
     };
+    if (typeof ttl_minutes === 'number' && Number.isFinite(ttl_minutes) && ttl_minutes >= 0) {
+      ipsState.default_ttl_minutes = Math.floor(ttl_minutes);
+      saveIpsSettings();
+    }
     if (typeof block_mode_enabled === 'boolean') {
       ipsState.block_mode_enabled = block_mode_enabled;
       if (!block_mode_enabled) {
-        ipsState.quarantined_ips = [];
-        ipsState.blocked_ips = [];
+        clearAllQuarantineDb();
       }
+      saveIpsSettings();
     }
     if (typeof block_ip === 'string' && block_ip.trim() !== '') {
       const ip = block_ip.trim();
-      enrollIpInQuarantine(ip, 'Manual Firewall Rule', 'signature', 100);
+      enrollIpInQuarantine(ip, 'Manual Firewall Rule', 'signature', 100, ttl_minutes);
     }
     if (typeof unblock_ip === 'string' && unblock_ip.trim() !== '') {
-      const ip = unblock_ip.trim();
-      ipsState.blocked_ips = ipsState.blocked_ips.filter((x) => x !== ip);
-      ipsState.quarantined_ips = ipsState.quarantined_ips.filter((x) => x.ip !== ip);
+      removeQuarantineIpDb(unblock_ip.trim());
     }
     if (clear_logs) {
       ipsState.recent_logs = [];
-      ipsState.quarantined_ips = [];
-      ipsState.blocked_ips = [];
+      clearAllQuarantineDb();
       ipsState.stats = {
         total_queries: 0,
         safe_allowed: 0,
@@ -1141,9 +1391,9 @@ async function startServer() {
   });
 
   app.get('/api/ips/catalog', (req, res) => {
+    pruneExpiredQuarantine();
     if (req.query.reset_quarantine === '1') {
-      ipsState.quarantined_ips = [];
-      ipsState.blocked_ips = [];
+      clearAllQuarantineDb();
     }
     res.json({
       block_mode_enabled: ipsState.block_mode_enabled,
