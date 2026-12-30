@@ -32,6 +32,112 @@ const execFileAsync = promisify(childProcess.execFile);
 const PYTHON_CMD = process.env.PYTHON_BIN || (process.platform === 'win32' ? 'python' : 'python3');
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || 'hybrid-ids-admin-secret';
 
+function getClientIp(req: express.Request): string {
+  const raw = req.socket.remoteAddress || '127.0.0.1';
+  const stripped = raw.replace(/^::ffff:/, '');
+  return stripped === '::1' ? '127.0.0.1' : stripped;
+}
+
+function isLocalhostIp(ip: string): boolean {
+  return ip === '127.0.0.1' || ip === '::1';
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderQuarantineHtml(ip: string, reason: string, riskScore: number): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>403 Quarantined — Hybrid IPS</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:1rem}
+    .card{max-width:560px;width:100%;background:#1e293b;border:1px solid #dc2626;border-radius:12px;padding:2rem;box-shadow:0 20px 50px rgba(0,0,0,.4)}
+    .badge{display:inline-block;background:#991b1b;color:#fecaca;font-weight:700;font-size:.75rem;letter-spacing:.08em;padding:.3rem .65rem;border-radius:999px;margin-bottom:1rem}
+    h1{margin:0 0 .5rem;font-size:1.5rem}
+    p{color:#cbd5e1;line-height:1.5;margin:.5rem 0}
+    .meta{margin-top:1.25rem;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:1rem;font-family:ui-monospace,monospace;font-size:.85rem;color:#e2e8f0}
+    .meta div{margin:.3rem 0}
+    .hint{margin-top:1.25rem;font-size:.85rem;color:#94a3b8}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">HTTP 403 &bull; LAYER 0 AUTO-QUARANTINE</div>
+    <h1>Access Blocked</h1>
+    <p>Your IP address has been quarantined by the Hybrid IPS active prevention engine. All requests to protected routes are dropped before reaching the application.</p>
+    <div class="meta">
+      <div><strong>Client IP:</strong> ${escapeHtml(ip)}</div>
+      <div><strong>Reason:</strong> ${escapeHtml(reason)}</div>
+      <div><strong>Risk Score:</strong> ${riskScore}/100 (Critical)</div>
+      <div><strong>Enforcement:</strong> App-level Layer 0 Pre-Filter</div>
+    </div>
+    <p class="hint">Ask the defender on System A to click <strong>Unban</strong> next to this IP in the Hybrid IDS Dashboard, then refresh this page.</p>
+  </div>
+</body>
+</html>`;
+}
+
+function renderDemoPortalHtml(ip: string, blockModeOn: boolean): string {
+  const modeText = blockModeOn ? 'BLOCK MODE: ON (IPS Active)' : 'BLOCK MODE: OFF (IDS Monitor Only)';
+  const modeColor = blockModeOn ? '#fca5a5' : '#fde68a';
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Protected Demo Portal — Hybrid IPS</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:2rem}
+    .wrap{max-width:720px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:2rem;box-shadow:0 4px 20px rgba(15,23,42,.06)}
+    .ok{display:inline-block;background:#dcfce7;color:#166534;font-weight:700;font-size:.78rem;padding:.3rem .7rem;border-radius:999px}
+    .mode{display:inline-block;background:#1e293b;color:${modeColor};font-size:.78rem;padding:.3rem .7rem;border-radius:999px;margin-left:.4rem}
+    h1{margin:.9rem 0 .4rem;font-size:1.5rem}
+    p{color:#475569;line-height:1.5}
+    .ip{font-family:ui-monospace,monospace;background:#f1f5f9;padding:.15rem .4rem;border-radius:4px;color:#0f172a}
+    .actions{display:grid;gap:.75rem;margin-top:1.5rem}
+    a.btn{display:block;text-decoration:none;padding:.85rem 1rem;border-radius:8px;border:1px solid #cbd5e1;color:#0f172a;font-weight:600;background:#fff}
+    a.btn:hover{background:#f8fafc}
+    a.danger{border-color:#fca5a5;background:#fef2f2;color:#991b1b}
+    a.danger:hover{background:#fee2e2}
+    .note{margin-top:1.5rem;font-size:.85rem;color:#64748b}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div>
+      <span class="ok">HTTP 200 &bull; ACCESS GRANTED</span>
+      <span class="mode">${escapeHtml(modeText)}</span>
+    </div>
+    <h1>Hybrid IPS Protected Demo App</h1>
+    <p>Connected from real client IP <span class="ip">${escapeHtml(ip)}</span>. Because this IP is not quarantined, normal requests pass through.</p>
+    <div class="actions">
+      <a class="btn" href="/api/demo/products?q=laptop">1. Safe Request: GET /api/demo/products?q=laptop</a>
+      <a class="btn danger" href="/api/demo/products?q=1%27%20UNION%20SELECT%20username,password%20FROM%20users--">2. SQL Injection Attack (Layer 1 Suricata)</a>
+      <a class="btn danger" href="/.env">3. Honeypot Decoy Probe: GET /.env (Layer 3A)</a>
+    </div>
+    <p class="note">After triggering an attack while Block Mode is ON, refresh <strong>/demo</strong> to verify Layer 0 blocks even this normal page with HTTP 403 QUARANTINED.</p>
+  </div>
+</body>
+</html>`;
+}
+
 function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
   const authHeader = req.headers['authorization'];
   const apiKeyHeader = req.headers['x-api-key'];
@@ -326,6 +432,86 @@ async function startServer() {
 
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+
+  // Layer 0 Global App-Level IP Quarantine Pre-Filter
+  // When Block Mode is ON, quarantined remote IPs are dropped with HTTP 403 on all protected routes
+  // (keeping /api/health open for reachability checks, and keeping localhost admin routes accessible).
+  app.use((req, res, next) => {
+    if (!ipsState.block_mode_enabled) {
+      next();
+      return;
+    }
+
+    const reqPath = req.path;
+    const isProtectedDemoRoute =
+      reqPath === '/demo' ||
+      reqPath === '/api/demo' ||
+      reqPath.startsWith('/api/demo/') ||
+      HONEYPOT_PATHS.includes(reqPath);
+
+    if (reqPath === '/api/health' || reqPath === '/api/ips/query') {
+      next();
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    if (isLocalhostIp(clientIp) && !isProtectedDemoRoute) {
+      next();
+      return;
+    }
+
+    const existingQuarantine = ipsState.quarantined_ips.find((q) => q.ip === clientIp);
+    if (!existingQuarantine) {
+      next();
+      return;
+    }
+
+    existingQuarantine.blocked_attempts += 1;
+    ipsState.stats.total_queries += 1;
+    ipsState.stats.attacks_blocked += 1;
+    ipsState.stats.quarantine_drops += 1;
+
+    const detail = `IP Auto-Quarantine Pre-Filter (Banned for: ${existingQuarantine.reason})`;
+    const qEntry: IpsQueryLogEntry = {
+      id: `ips-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      query_type: 'ATTACK',
+      scenario: 'quarantine_repeat_probe',
+      label: `Blocked ${req.method} ${reqPath}`,
+      src_ip: clientIp,
+      dst_ip: '10.0.0.50',
+      dst_port: PORT,
+      payload_summary: `${req.method} ${safeDecode(req.originalUrl || req.url)} HTTP/1.1`,
+      detection_engine: 'quarantine',
+      detection_detail: detail,
+      shannon_entropy: 0,
+      risk_score: 100,
+      category: 'Critical',
+      action: 'QUARANTINED',
+      http_status: 403,
+      alert_id: null,
+    };
+    ipsState.recent_logs.unshift(qEntry);
+    if (ipsState.recent_logs.length > 40) {
+      ipsState.recent_logs.length = 40;
+    }
+
+    const accept = String(req.headers.accept || '');
+    if (accept.includes('text/html') && !reqPath.startsWith('/api/')) {
+      res.status(403).setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(renderQuarantineHtml(clientIp, existingQuarantine.reason, 100));
+      return;
+    }
+
+    res.status(403).json({
+      action: 'QUARANTINED',
+      http_status: 403,
+      ip: clientIp,
+      reason: existingQuarantine.reason,
+      risk_score: 100,
+      detail,
+    });
+  });
 
   // Capture real incoming HTTP requests (URL, query string, User-Agent) into live packet buffer
   app.use((req, _res, next) => {
@@ -839,24 +1025,78 @@ async function startServer() {
   // Real Zero-Trust Honeypot Decoy Endpoints on Express Server
   for (const trapPath of HONEYPOT_PATHS) {
     app.get(trapPath, async (req, res) => {
-      const attackerIp = req.socket.remoteAddress?.replace(/^::ffff:/, '') || '198.51.100.99';
+      const attackerIp = getClientIp(req);
       const entry = await inspectAndRecordSingleIpsQuery({
         scenario: 'attack_honeypot_env',
         query_type: 'ATTACK',
         label: `Zero-Trust Honeypot Probe (${trapPath})`,
         src_ip: attackerIp,
         dst_ip: '10.0.0.50',
-        dst_port: 3000,
+        dst_port: PORT,
         payload_summary: `GET ${trapPath} HTTP/1.1`,
       });
       res.status(entry.http_status).json({
         honeypot_trap: true,
+        ip: attackerIp,
         action: entry.action,
         risk_score: entry.risk_score,
         detail: entry.detection_detail,
       });
     });
   }
+
+  // Protected Demo Endpoints for Real 2-System Live Demonstration
+  app.get('/demo', (req, res) => {
+    const clientIp = getClientIp(req);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderDemoPortalHtml(clientIp, ipsState.block_mode_enabled));
+  });
+
+  app.get('/api/demo/products', async (req, res) => {
+    const clientIp = getClientIp(req);
+    const decodedUrl = safeDecode(req.originalUrl || req.url);
+    const ua = String(req.headers['user-agent'] || 'Mozilla/5.0');
+    const queryTerm = typeof req.query.q === 'string' ? req.query.q : 'catalog';
+    const rawHttp = /jndi:|nmap scripting engine/i.test(ua)
+      ? `GET ${decodedUrl} HTTP/1.1 | User-Agent: ${ua}`
+      : `GET ${decodedUrl} HTTP/1.1`;
+
+    const entry = await inspectAndRecordSingleIpsQuery({
+      scenario: 'safe_search',
+      query_type: 'SAFE',
+      label: `Live Request: GET /api/demo/products?q=${queryTerm.slice(0, 28)}`,
+      src_ip: clientIp,
+      dst_ip: '10.0.0.50',
+      dst_port: PORT,
+      payload_summary: rawHttp,
+    });
+
+    if (entry.http_status === 403) {
+      res.status(403).json({
+        action: entry.action,
+        http_status: 403,
+        ip: clientIp,
+        risk_score: entry.risk_score,
+        detail: entry.detection_detail,
+      });
+      return;
+    }
+
+    res.status(200).json({
+      action: entry.action,
+      http_status: 200,
+      ip: clientIp,
+      message:
+        entry.action === 'ALLOWED_UNBLOCKED'
+          ? 'Threat detected (Block Mode OFF — request allowed)'
+          : 'Access granted — IP is not quarantined',
+      detail: entry.detection_detail,
+      items: [
+        { id: 1, name: 'Enterprise Firewall Appliance', price: 1299 },
+        { id: 2, name: 'Managed Packet Sensor', price: 649 },
+      ],
+    });
+  });
 
   app.get('/api/ips/status', (_req, res) => {
     res.json(ipsState);
@@ -917,18 +1157,21 @@ async function startServer() {
       query_type?: 'SAFE' | 'ATTACK';
       label?: string;
       src_ip?: string;
+      use_real_ip?: boolean;
       dst_ip?: string;
       dst_port?: number;
       payload_summary?: string;
     };
     const preset =
       DEMO_QUERY_SUITE.find((q) => q.scenario === body.scenario) || DEMO_QUERY_SUITE[0];
+    const clientIp = getClientIp(req);
+    const resolvedSrcIp = body.use_real_ip ? clientIp : body.src_ip || clientIp;
 
     const entry = await inspectAndRecordSingleIpsQuery({
       scenario: body.scenario || preset.scenario,
       query_type: body.query_type || preset.query_type,
       label: body.label || preset.label,
-      src_ip: body.src_ip || preset.src_ip,
+      src_ip: resolvedSrcIp,
       dst_ip: body.dst_ip || preset.dst_ip,
       dst_port: body.dst_port || preset.dst_port,
       payload_summary: body.payload_summary || preset.payload_summary,

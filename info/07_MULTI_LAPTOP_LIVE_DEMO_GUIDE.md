@@ -1,136 +1,159 @@
-# Multi-Laptop Live Demonstration & Cross-Network Attack Testing
-## Hosting on Laptop A & Attacking from Laptop B
+# Two-System Live Demo Guide (Real IP Blocking & Layer 0 Quarantine)
 
-This guide explains what happens when you host the Hybrid IDPS server on one computer (Laptop A) and an external attacker (Laptop B, e.g., your friend or an examiner) attacks your machine across the network.
+This guide gives you the single best way to demonstrate Hybrid IDS / IPS across two real machines so your mentor can watch:
+
+1. A normal request from System B pass (`HTTP 200 ALLOWED`) with System B's real IP.
+2. An attack from System B get detected (IDS mode) and blocked (`HTTP 403 BLOCKED`) when Block Mode is ON.
+3. System B's real IP get quarantined at Layer 0 so even a completely safe page (`/demo`) and API (`/api/demo/products`) return `HTTP 403 QUARANTINED`.
+4. Clicking `Unban` on System A restore System B's access immediately (`HTTP 200 ALLOWED`).
+
+This uses **app-level HTTP 403 quarantine** inside `server.ts`. No Administrator rights are needed for Node.js, and System A (`localhost`) stays accessible so you can never lock yourself out of the dashboard.
 
 ---
 
-## 1. Direct Answer: What Happens?
+## Architecture Summary
 
-The server in `server.ts` binds to `0.0.0.0:3000`, which means it listens on **all active network interfaces** (localhost `127.0.0.1` and your physical Wi-Fi/Ethernet LAN IP like `192.168.1.50`).
+| Component | Role | Details |
+| --- | --- | --- |
+| System A (Defender) | Runs `npm run dev` on `0.0.0.0:3000` | Hosts the Hybrid IDS Dashboard, protected `/demo` app, and Layer 0 quarantine middleware. |
+| System B (Client / Attacker) | Browser + optional Python (`live_demo.py`) | Connects over hotspot/LAN to `http://<SYSTEM_A_IP>:3000`. |
+| Layer 0 Enforcement | Express middleware in `server.ts` | Reads real TCP socket IP (`req.socket.remoteAddress`). When Block Mode is ON, quarantined remote IPs receive HTTP `403 QUARANTINED` on all protected routes (including `/demo`, `/api/demo/products`, `/`, and honeypot paths). |
+| Safe Exemptions | Always reachable | `/api/health` stays open so you can prove the server is still alive while System B is blocked. Localhost dashboard/admin routes stay open on System A so you can click `Unban`. `/api/ips/query` handles its own Layer 0 check so `live_demo.py` receives structured JSON. |
 
-When your friend configures her attack script or tools to target your machine's IP (`http://<YOUR_IP>:3000`):
+---
 
-1. **Physical Network Transmission:** Real TCP/IP packets leave Laptop B's network card, traverse the local Wi-Fi router or mobile hotspot, and hit Laptop A's network interface on port 3000.
-2. **Real Client IP Detection:** Express reads the genuine network origin from the underlying TCP socket:
-   ```typescript
-   const attackerIp = req.socket.remoteAddress?.replace(/^::ffff:/, '');
-   // Result: Laptop B's real LAN IP, e.g., 192.168.1.75
+## Step 1: Network & Firewall Setup (2 Minutes)
+
+Use a **phone mobile hotspot**. College and office Wi-Fi often enable AP/client isolation, which blocks direct laptop-to-laptop traffic.
+
+1. Connect **System A** and **System B** to the same hotspot.
+2. On **System A**, find your IPv4 address:
+   ```powershell
+   ipconfig
    ```
-3. **If Block Mode is OFF (Monitor Mode / IDS):**
-   * The query is inspected by Layer 1 (Suricata), Layer 2 (ML), and Layer 3 (Honeypot/Entropy).
-   * Threats are identified and alerts are logged to the database.
-   * **Action:** `ALLOWED_UNBLOCKED` (`HTTP 200 OK`). Her traffic reaches the server, but your dashboard shows live red threat alerts coming from her IP.
-4. **If Block Mode is ON (Active Prevention Mode / IPS):**
-   * **First Attack:** Detected by Layer 1, 2, or 3. The connection is terminated with **`HTTP 403 Forbidden`**.
-   * **Stateful Quarantine Enrollment:** Laptop B's real IP (`192.168.1.75`) is immediately blacklisted in the **Layer 0 In-Memory Quarantine Cache**.
-   * **Subsequent Requests:** When Laptop B sends any subsequent query, **Layer 0 drops it in 0.01 ms** before Suricata or ML are ever invoked (`HTTP 403 QUARANTINED`).
-
----
-
-## 2. Three Practical Approaches for the Live Demo
-
-You can execute a cross-laptop demonstration using three distinct approaches, ranging from simple scripted verification to live raw penetration testing:
-
-### Approach 1: Multi-Laptop Simulation via `live_demo.py` (Recommended for Vivas)
-* **Setup:**
-  1. Connect both Laptop A (Host) and Laptop B (Attacker) to the same Wi-Fi router or phone hotspot.
-  2. On Laptop A, find your LAN IP address:
-     ```powershell
-     ipconfig
-     # Note down the "IPv4 Address", e.g., 192.168.1.50
-     ```
-  3. Start the server on Laptop A:
-     ```powershell
-     npm run dev
-     ```
-  4. On Laptop B, install nothing except Python. Run `live_demo.py` pointing to Laptop A's IP:
-     ```powershell
-     python live_demo.py --url http://192.168.1.50:3000 --set-block on
-     ```
-* **What Happens:**
-  * Laptop B streams 16 multi-layer queries (Safe queries, SQLi, Log4j, SYN floods, Slowloris, Decoys).
-  * Laptop A's SOC dashboard updates live in real-time on your screen.
-  * Laptop B's terminal displays real-time verdicts (`HTTP 200 ALLOWED`, `HTTP 403 BLOCKED`, `HTTP 403 QUARANTINED`).
-
----
-
-### Approach 2: Direct Browser & CLI Attack (No Python Required on Laptop B)
-Your friend does not even need to run a script. She can attack your server directly using standard web browsers or command-line utilities:
-
-#### Test A: Trigger Layer 3B (Zero-Trust Honeypot Decoy)
-* On Laptop B, open Google Chrome or Edge and navigate to:
-  ```text
-  http://192.168.1.50:3000/.env
-  ```
-  or
-  ```text
-  http://192.168.1.50:3000/.aws/credentials
-  ```
-* **Result:**
-  * Laptop A intercepts Laptop B's real IP via `req.socket.remoteAddress`.
-  * Laptop B receives:
-    ```json
-    {
-      "honeypot_trap": true,
-      "action": "BLOCKED",
-      "risk_score": 100,
-      "detail": "Zero-Trust Canary Accessed: /.env"
-    }
-    ```
-  * Laptop B's IP is automatically quarantined!
-
-#### Test B: Trigger Layer 1 (Suricata SQL Injection) via cURL
-* On Laptop B (Terminal / PowerShell):
-  ```bash
-  curl -X POST http://192.168.1.50:3000/api/ips/query \
-    -H "Content-Type: application/json" \
-    -d '{"payload_summary": "SELECT * FROM users WHERE id=1 OR 1=1 UNION SELECT password FROM admin", "label": "Direct SQLi Exploit"}'
-  ```
-* **Result:**
-  * Suricata matches `SID 2010935 (SQL Injection)`.
-  * Returns `HTTP 403 Forbidden` (`action: BLOCKED`).
-
----
-
-### Approach 3: Realistic Penetration Testing Tools (Nmap / Metasploit / Python Requests)
-If an examiner asks: *"Can we use real security tools like Nmap or Sqlmap?"*
-
-Yes:
-1. **Nmap Scan from Laptop B:**
-   ```bash
-   nmap -sS -p 80,443,3000 192.168.1.50
+   Copy the **Wireless LAN adapter Wi-Fi -> IPv4 Address**. The examples below use `192.168.43.10` — replace it with yours.
+3. On **System A**, open **PowerShell as Administrator** and allow inbound TCP port `3000`:
+   ```powershell
+   New-NetFirewallRule -DisplayName "Hybrid-IDS-Port3000" -Direction Inbound -LocalPort 3000 -Protocol TCP -Action Allow
    ```
-   * Fast port scanning triggers high SYN flag ratios and microsecond inter-arrival times.
-   * Captured packets processed through the flow pipeline trigger **Tier 2 (Random Forest ML Anomaly)** with `risk_score >= 80`.
-2. **Wireshark Capture & Replay:**
-   * Laptop B attacks Laptop A while Wireshark records the interface.
-   * Save the capture as `attack_capture.pcap`.
-   * Drag and drop `attack_capture.pcap` directly into the web UI at `http://localhost:3000/upload`.
-   * The hybrid pipeline validates the 5-tuples, extracts the 19 features, and correlates the multi-stage attack.
+   *(After the demo, remove the rule with: `Remove-NetFirewallRule -DisplayName "Hybrid-IDS-Port3000"`.)*
+4. On **System A**, start the server:
+   ```powershell
+   cd D:\Projects\apps\hybrid-ids
+   npm run dev
+   ```
+   Open `http://localhost:3000` in Chrome on System A and position it where your mentor can see the IPS panel, log table, and **Quarantined IPs** bar.
+5. On **System B**, verify connectivity (on Windows PowerShell, always use `curl.exe` instead of `curl`):
+   ```powershell
+   curl.exe http://192.168.43.10:3000/api/health
+   ```
+   Expected response:
+   ```json
+   {"suricata":"ok","model":"ok","database":"ok"}
+   ```
 
 ---
 
-## 3. Critical Troubleshooting & Network Checklist
+## Step 2: Best Live Demo Flow (Browser on System B)
 
-If Laptop B cannot connect to Laptop A, verify the following three common network issues:
+This is the easiest and most convincing flow because it requires zero installs on System B.
 
-### 1. Windows Defender Firewall (Most Common Issue)
-By default, Windows blocks incoming connections on port 3000 from external network devices.
-* **Fix on Laptop A (Run in Admin PowerShell):**
-  ```powershell
-  New-NetFirewallRule -DisplayName "Hybrid-IDS-Port3000" -Direction Inbound -LocalPort 3000 -Protocol TCP -Action Allow
-  ```
-* Alternatively, set your Wi-Fi network profile to **Private** in Windows Settings.
+1. **Start with `BLOCK MODE: OFF` on System A's dashboard.**
+2. **Normal access passes:** On System B's browser, open:
+   ```text
+   http://192.168.43.10:3000/demo
+   ```
+   Result: Green **`HTTP 200 • ACCESS GRANTED`** page showing System B's real LAN IP. Click **1. Safe Request** to log a green `200 ALLOWED` entry on System A's dashboard.
+3. **IDS Monitor Mode (detect, do not block):** Go back to `/demo` on System B and click **2. SQL Injection Attack** (or **3. Honeypot Decoy Probe `/.env`**).
+   Result: System B receives `HTTP 200` with `"action":"ALLOWED_UNBLOCKED"`. System A's dashboard logs the threat with System B's real IP.
+4. **Enable IPS prevention:** On System A's dashboard, toggle **`BLOCK MODE: ON`**.
+5. **Attack gets blocked and quarantined:** On System B, click **2. SQL Injection Attack** or visit:
+   ```text
+   http://192.168.43.10:3000/.env
+   ```
+   Result: System B receives **`HTTP 403 Forbidden`** with `"action":"BLOCKED"`. System B's real IP immediately appears in System A's **Quarantined IPs** bar.
+6. **Prove the IP is truly quarantined (mentor's question):** On System B, refresh the completely normal page:
+   ```text
+   http://192.168.43.10:3000/demo
+   ```
+   Result: System B sees the dark **`HTTP 403 • LAYER 0 AUTO-QUARANTINE — Access Blocked`** page with its real IP and ban reason.
+   To prove the server itself is still healthy and only System B is blocked, open `http://192.168.43.10:3000/api/health` (returns `200 OK`) while System A's dashboard stays fully usable.
+7. **Restore access:** On System A's dashboard, click **`Unban`** next to System B's IP. Have System B refresh `/demo` — it immediately returns **`HTTP 200 • ACCESS GRANTED`**.
 
-### 2. Wi-Fi "AP / Client Isolation" (College / Campus Networks)
-Many university and enterprise Wi-Fi networks enable **Client Isolation**, which forbids wireless devices from talking directly to each other.
-* **Solution:** Turn on a mobile hotspot on your phone. Connect both laptops to that mobile hotspot. Client isolation is disabled on phone hotspots, allowing direct peer-to-peer communication.
+---
 
-### 3. Verify IP Connectivity First
-Before running attack tools, verify basic network reachability from Laptop B:
+## Step 3: Optional Terminal Version on System B (`live_demo.py --real`)
+
+Copy only `live_demo.py` to System B (uses Python standard library only; no `pip install` needed).
+
+Run the real-IP 4-step sequence (safe -> SQLi -> `/.env` -> repeat safe):
+
 ```powershell
-ping 192.168.1.50
-curl http://192.168.1.50:3000/api/health
+# With BLOCK MODE: ON on System A's dashboard
+python live_demo.py --url http://192.168.43.10:3000 --real
 ```
-If `/api/health` returns `{"status":"ok"}`, the path is clear for the live attack demo.
+
+Expected sequence when Block Mode is ON:
+1. `Safe GET /api/demo/products` -> `[200 ALLOWED]` (real client IP)
+2. `SQLi Attack (Layer 1 Suricata)` -> `[403 BLOCKED]` (`SID 2010935`) and quarantines the real IP
+3. `Honeypot Probe GET /.env (L3A)` -> `[403 QUARANTINED]`
+4. `Repeat Safe GET /api/demo/products` -> `[403 QUARANTINED]`
+
+After clicking **`Unban`** on System A's dashboard, verify recovery from System B:
+
+```powershell
+python live_demo.py --url http://192.168.43.10:3000 --check
+```
+
+Expected result: `[200 ALLOWED]` with System B's real IP.
+
+*(Note: `--real` and `--check` never spoof `src_ip` and never reset the quarantine list.)*
+
+---
+
+## Step 4: Optional 16-Scenario Multi-Layer Matrix
+
+After proving real 2-system blocking with `/demo` or `--real`, you can also run the 16-scenario suite to showcase Layer 1 (Suricata), Layer 2 (Random Forest ML), Layer 3A (Honeypot), and Layer 3B (Entropy DPI) together:
+
+```powershell
+# Pass 1: Monitor only (Block OFF)
+python live_demo.py --url http://192.168.43.10:3000 --set-block off
+
+# Pass 2: Active prevention (Block ON)
+python live_demo.py --url http://192.168.43.10:3000 --set-block on
+```
+
+Be transparent if asked: this 16-scenario mode replays curated synthetic PCAP scenarios with preset demonstration IPs so low-level attacks (SYN Flood, Slowloris, shellcode) can be demonstrated safely without flooding the hotspot. It clears quarantine at the start of the run.
+
+*(If you run a manual `curl.exe` against `POST /api/ips/query` without a `src_ip` field, the server now defaults to the caller's real socket IP instead of a preset IP.)*
+
+```powershell
+curl.exe -X POST http://192.168.43.10:3000/api/ips/query `
+  -H "Content-Type: application/json" `
+  -d "{\"scenario\":\"attack_sqli\",\"payload_summary\":\"GET /admin/login.php?id=1' UNION SELECT username,password FROM users--\"}"
+```
+
+---
+
+## Troubleshooting
+
+- **System B times out connecting to System A:**
+  1. Confirm both devices are on the same hotspot (not campus Wi-Fi with client isolation).
+  2. Re-check `ipconfig` on System A in case the IP changed after reconnecting.
+  3. Confirm the Windows Firewall rule for inbound TCP port `3000` is active on System A.
+  4. Verify `http://192.168.43.10:3000/api/health` works before testing `/demo`.
+- **Single-laptop dry run before meeting your mentor:**
+  You can test the full flow alone on System A using `http://127.0.0.1:3000/demo`. Hitting `/.env` with Block Mode ON quarantines `127.0.0.1` on `/demo` and `/api/demo/products` while keeping `http://localhost:3000` (the dashboard) unlocked so you can click `Unban`.
+- **PowerShell `curl` error:**
+  Windows PowerShell aliases `curl` to `Invoke-WebRequest`. Use `curl.exe` explicitly.
+
+---
+
+## Honest Mentor Q&A
+
+- **"Is the IP blocked at the app level or OS firewall level?"**
+  App-level HTTP 403 at Layer 0 in the Express server. Every request from the quarantined IP to protected routes is dropped immediately before Suricata, ML, or route handlers run. In production, the same quarantine event can be pushed to an OS firewall (`netsh`/`iptables`/`nftables`) or WAF.
+- **"Why does `/api/health` still return 200?"**
+  It is intentionally exempted as a health probe so operators can verify the server is online while confirming the attacker IP is blocked on application routes.
+- **"How do we prove you didn't fake the IP?"**
+  System B opens `/demo` or runs `live_demo.py --real` directly over the network. The server reads `req.socket.remoteAddress` directly from the TCP socket — matching System B's `ipconfig` IPv4 address — and blocks that exact IP across `/demo`, `/api/demo/products`, and other protected routes.

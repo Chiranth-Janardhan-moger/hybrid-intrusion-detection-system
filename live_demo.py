@@ -47,6 +47,102 @@ def api_request(base_url: str, path: str, method: str = "GET", payload: dict | N
         sys.exit(1)
 
 
+def http_get_status(base_url: str, path: str) -> tuple[int, dict]:
+    url = f"{base_url.rstrip('/')}{path}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            parsed = {"detail": body[:160]}
+        return exc.code, parsed
+    except urllib.error.URLError as exc:
+        print(f"\n{RED}{BOLD}[ERROR]{RESET} Could not connect to Hybrid IDS server at {base_url}")
+        print(f"Make sure the server is running and port 3000 is open. Details: {exc}\n")
+        sys.exit(1)
+
+
+def print_real_verdict(step: str, label: str, status: int, data: dict) -> None:
+    action = str(data.get("action", "OK" if status == 200 else "ERROR"))
+    detail = str(data.get("detail") or data.get("message") or "")
+    client_ip = str(data.get("ip", "unknown"))
+    if status == 200 and action == "ALLOWED":
+        badge = f"{GREEN}{BOLD}[200 ALLOWED]{RESET}"
+    elif status == 200 and action == "ALLOWED_UNBLOCKED":
+        badge = f"{YELLOW}{BOLD}[200 ALLOWED (Block OFF)]{RESET}"
+    elif action == "QUARANTINED":
+        badge = f"{MAGENTA}{BOLD}[403 QUARANTINED]{RESET}"
+    elif status == 403:
+        badge = f"{RED}{BOLD}[403 BLOCKED]{RESET}"
+    else:
+        badge = f"{CYAN}[{status} {action}]{RESET}"
+    print(f" {step:<4} | {client_ip:<15} | {label:<34} | {badge} {detail[:58]}")
+
+
+def run_real_demo(base_url: str, delay_sec: float = 0.4, check_only: bool = False) -> None:
+    health_code, health = http_get_status(base_url, "/api/health")
+    if health_code != 200:
+        print(f"{RED}{BOLD}[ERROR]{RESET} /api/health returned HTTP {health_code}: {health}")
+        sys.exit(1)
+
+    if check_only:
+        status, data = http_get_status(base_url, "/api/demo/products?q=laptop")
+        print("\n" + "=" * 116)
+        print(f" {BOLD}{CYAN}HYBRID IPS — REAL CLIENT ACCESS CHECK{RESET} ({base_url})")
+        print("-" * 116)
+        print_real_verdict("CHK", "Safe GET /api/demo/products", status, data)
+        print("=" * 116 + "\n")
+        return
+
+    steps = [
+        ("1", "Safe GET /api/demo/products", "/api/demo/products?q=laptop"),
+        (
+            "2",
+            "SQLi Attack (Layer 1 Suricata)",
+            "/api/demo/products?q=1%27%20UNION%20SELECT%20username,password%20FROM%20users--",
+        ),
+        ("3", "Honeypot Probe GET /.env (L3A)", "/.env"),
+        ("4", "Repeat Safe GET /api/demo/products", "/api/demo/products?q=laptop"),
+    ]
+
+    print("\n" + "=" * 116)
+    print(f" {BOLD}{CYAN}HYBRID IDS / IPS — REAL 2-SYSTEM LIVE DEMO (REAL SOCKET IP + LAYER 0 QUARANTINE){RESET}")
+    print(f" Target Server : {base_url}")
+    print(f" Server Health : suricata={health.get('suricata')} model={health.get('model')} db={health.get('database')}")
+    print(f" Note          : Does NOT spoof src_ip and does NOT reset quarantine.")
+    print("=" * 116)
+    print(f" {'STEP':<4} | {'REAL CLIENT IP':<15} | {'REQUEST':<34} | {'VERDICT & DETAIL'}")
+    print("-" * 116)
+
+    last_status = 200
+    last_action = ""
+    for step_num, label, path in steps:
+        status, data = http_get_status(base_url, path)
+        last_status = status
+        last_action = str(data.get("action", ""))
+        print_real_verdict(step_num, label, status, data)
+        if delay_sec > 0:
+            time.sleep(delay_sec)
+
+    print("-" * 116)
+    if last_status == 403 and last_action == "QUARANTINED":
+        print(
+            f" {MAGENTA}{BOLD}QUARANTINE VERIFIED:{RESET} Step 4 (a safe request) was blocked with HTTP 403 QUARANTINED.\n"
+            f" To restore access, click {BOLD}Unban{RESET} on System A's dashboard, then run:\n"
+            f"   python live_demo.py --url {base_url} --check"
+        )
+    else:
+        print(
+            f" {YELLOW}{BOLD}MONITOR MODE RESULT:{RESET} Step 4 returned HTTP {last_status}. "
+            f"Turn {BOLD}BLOCK MODE: ON{RESET} on System A's dashboard and run again to demonstrate blocking & quarantine."
+        )
+    print("=" * 116 + "\n")
+
+
 def run_single_pass(base_url: str, delay_sec: float = 0.20, attacks_only: bool = False) -> None:
     catalog = api_request(base_url, "/api/ips/catalog?reset_quarantine=1", method="GET")
     block_on = bool(catalog.get("block_mode_enabled", False))
@@ -160,6 +256,16 @@ def main() -> None:
         action="store_true",
         help="Execute only the attack scenarios",
     )
+    parser.add_argument(
+        "--real",
+        action="store_true",
+        help="Run the real 2-system flow (real socket IP, no quarantine reset): safe -> SQLi -> /.env -> safe again",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Send a single safe GET /api/demo/products request to test if this IP is allowed or quarantined",
+    )
     args = parser.parse_args()
 
     if args.set_block:
@@ -168,7 +274,9 @@ def main() -> None:
 
     delay = 0.04 if args.fast else 0.20
 
-    if args.loop:
+    if args.real or args.check:
+        run_real_demo(args.url, delay_sec=delay, check_only=args.check)
+    elif args.loop:
         try:
             while True:
                 run_single_pass(args.url, delay_sec=delay, attacks_only=args.attacks_only)
